@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Umpire Studio</title><link rel="stylesheet" href="styles.css?v=recording-picker"></head>
+<body><header><div class="shell studio-header">
+  <div class="studio-brand"><span class="brand-mark" aria-hidden="true">◉</span><div>
+    <strong>Smart Umpire Studio</strong><span>AI-powered cricket decision system</span>
+  </div></div>
+  <div class="studio-status"><strong id="studio-recording">No recording selected</strong>
+    <span id="studio-engine"></span></div>
+  <div class="header-actions"><span id="studio-mode" class="status-chip">On-demand review</span>
+    <button id="studio-fullscreen" title="Fullscreen (F)">⛶ <span>Fullscreen</span></button></div>
+</div></header>
+<main class="shell">
+<h1 class="sr-only">Cricket decision review</h1>
+<div id="summary" role="status" aria-label="Delivery summary"></div>
+<p id="result-meta"></p>
+<p id="error" role="alert" hidden></p>
+<section class="studio-panel"><div class="studio-toolbar"><h2>Match replay</h2><button class="primary" id="umpire-replay" hidden>▶ Start Umpire Replay</button></div>
+<div class="recording-picker">
+  <label>Video Library<select id="recordings"><option value="">Choose a recording</option></select></label>
+  <button id="previous">Previous video</button><button id="next">Next video</button>
+  <button id="review-recording">Analyse recording</button>
+</div>
+<details id="studio-library"><summary>Recording library and batch analysis</summary>
+<div class="row"><label>Add recordings<input type="file" id="upload" accept="video/*" multiple></label>
+<button id="camera">Connect camera</button><button id="disconnect" hidden>Disconnect camera</button></div>
+<details><summary>Manage recordings</summary><div id="library" aria-label="Recordings"></div></details>
+<div class="batch-tools"><div id="batch-recordings" aria-label="Select recordings to analyse"></div>
+<button id="review-selected" disabled>Analyse selected recordings</button>
+<button id="stop-batch" hidden>Stop batch</button><p id="batch-status" role="status"></p></div>
+
+<div class="row">
+<label>Delivery<select id="delivery"><option value="">Choose a delivery</option></select></label>
+<button id="replay">Replay delivery</button></div></details>
+<div id="replay-view">
+  <div class="replay-layout">
+    <div class="replay-main"><div id="replay-stage">
+      <video id="player" controls playsinline preload="metadata"></video>
+      <canvas id="replay-overlay" hidden aria-hidden="true"></canvas>
+      <div id="replay-verdict" hidden role="status"></div>
+    </div>
+  <div id="replay-controls" hidden>
+    <div class="seek-row"><input id="replay-seek" type="range" step="0.001" aria-label="Seek within delivery"><output id="replay-time">0:00 / 0:00</output></div>
+    <div class="media-bar">
+      <button id="replay-prev" title="Previous delivery (←)" aria-label="Previous delivery">⏮</button>
+      <button id="replay-repeat" title="Replay delivery (R)" aria-label="Replay current delivery">↻</button>
+      <button id="replay-play" class="primary" title="Play or pause (Space)" aria-label="Pause">❚❚</button>
+      <button id="replay-next" title="Next delivery (→)" aria-label="Next delivery">⏭</button>
+      <button id="replay-fullscreen" title="Fullscreen (F)" aria-label="Fullscreen replay">⛶</button>
+      <details class="replay-settings"><summary>Settings</summary>
+        <label>Playback speed<select id="replay-speed"><option value="auto">0.85× default</option><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1.0×</option><option value="1.25">1.25×</option></select></label>
+        <label><input id="replay-auto-next" type="checkbox" role="switch" checked> Auto next</label>
+        <label><input id="replay-trail" type="checkbox" role="switch" checked> Trajectory</label>
+        <label><input id="replay-pitch" type="checkbox" role="switch" checked> Pitch boundaries</label>
+        <label><input id="replay-zoom" type="checkbox" role="switch" checked> Bounce close-up</label>
+        <label><input id="replay-slow" type="checkbox" role="switch" checked> Auto slow motion</label>
+      </details>
+      <button id="replay-exit" title="Exit delivery replay">Exit replay</button>
+    </div>
+  </div>
+  </div>
+  <aside id="replay-evidence" hidden aria-label="Bounce camera evidence">
+    <div class="cam-heading"><h3>Bounce Cam</h3><span id="replay-position"></span></div>
+    <div class="cam-feed">
+      <canvas id="replay-closeup" hidden aria-label="Synchronized bounce close-up"></canvas>
+      <p id="replay-contact">Select a delivery to view bounce evidence.</p>
+    </div>
+    <div id="replay-measurements"></div>
+    <button id="replay-bounce" disabled>↻ Replay Bounce</button>
+    <div id="bounce-frame-controls" class="bounce-frame-controls" hidden>
+      <button id="bounce-prev" aria-label="Previous source frame">−1 frame</button>
+      <button id="bounce-exact">Contact frame</button>
+      <button id="bounce-next" aria-label="Next source frame">+1 frame</button>
+    </div>
+  </aside>
+  </div>
+  <nav id="replay-timeline" aria-label="Delivery timeline" hidden></nav>
+</div>
+<img id="camera-preview" hidden alt="Live camera preview"><p id="meta">Choose a recording or connect a camera.</p></section>
+<section class="setup-panel"><details><summary>Pitch calibration</summary><p>Use a frame from this camera angle. Click both ends of the middle line, then mark four corners along the actual sidelines, starting at the bowler’s end.</p>
+<button id="capture">Use current video frame</button><canvas id="canvas" hidden aria-label="Calibration frame"></canvas>
+<p id="step" aria-live="polite"></p><div class="row"><button id="undo">Undo point</button><button id="clear">Redraw line</button>
+<span>Contact close to the line can require review.</span></div>
+<div class="row"><label><input id="verified" type="checkbox"> I verified the line and both sides</label><button id="save">Save calibration</button><span id="calStatus"></span></div></details></section>
+<section><h2>Video review</h2><div class="row"><label for="review-model">Ball detector</label><select id="review-model"><option value="v2">V2 · Production</option><option value="v6">V6 · Experimental</option></select>
+<button class="primary" id="start">REVIEW last 20 s</button><button id="cancel-review" hidden>Cancel analysis</button><strong id="status" role="status">Ready</strong></div>
+<button id="auto-camera" type="button" hidden aria-pressed="false">Start automatic camera analysis</button>
+<label for="decision-mode">Decision mode</label>
+<select id="decision-mode"><option value="prototype">Prototype</option><option value="strict">Strict</option></select>
+<progress id="progress" max="1" value="0"></progress><p id="stats"></p>
+<img id="tracking" hidden alt="Processed recording with ball boxes, trajectory and calibrated sides"></section>
+<section id="delivery-decisions">
+<h2>Delivery decisions</h2>
+<div class="decision-rules" aria-label="First bounce rule">
+  <div class="rule legal"><span>Batter-side first bounce inside the sidelines. Prototype also calls FAIR when no bounce is confirmed.</span><strong>FAIR DELIVERY</strong></div>
+  <div class="rule no_ball"><span>Bowler-side bounce or a bounce beyond either sideline</span><strong>NO-BALL</strong></div>
+</div>
+<div id="breakdown"></div><div id="decisions">Waiting for a delivery.</div></section></main><script src="app.js?v=recording-picker"></script></body></html>
+

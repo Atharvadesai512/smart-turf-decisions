@@ -1,0 +1,12 @@
+﻿*.mp4
+*.mov
+*.avi
+*.pt
+sessions/
+datasets/
+runs/
+results/
+new_dataset/
+__pycache__/
+.venv/
+/archive/
