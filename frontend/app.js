@@ -5,7 +5,10 @@ const reviewHistory = new Map();
 const batchSelection = new Set();
 let batch = null, refreshing = false;
 let currentReview = null, cameraConnected = false, cameraReady = false;
+let currentTracking = null, finishedTracking = null;
+let bounceResultKey = "";
 let autoCamera = false, cameraCursor = null, nextCameraReview = 0, cameraCoverageGap = 0;
+let clipPreviewEnd = null;
 let recordings = [], libraryKey = "";
 let umpireReplay = null, replayEpoch = 0;
 const videoQuery = id => "?video_id=" + encodeURIComponent(id);
@@ -36,6 +39,10 @@ async function api(path, payload) {
 function problem(message) {
   $("error").textContent = message;
   $("error").hidden = !message;
+  if ($("analysis-error")) {
+    $("analysis-error").textContent = message;
+    $("analysis-error").hidden = !message;
+  }
 }
 async function action(fn) {
   if (busy) return;
@@ -147,25 +154,25 @@ async function frame(time, restore) {
 }
 async function select(id, {fromReviewLink = false} = {}) {
   if (!id) return;
+  if (currentTracking) throw Error("Wait for the current ball-tracking run to finish or cancel it first.");
   autoCamera = false;
   state = await api("select", {video_id:id});
+  dirty = false;
   player.hidden = false;
   $("camera-preview").hidden = true;
   stopUmpireReplay();
+  finishedTracking = null;
+  $("tracking-video").pause();
+  $("tracking-video").removeAttribute("src");
+  $("tracking-video").hidden = true;
+  sessionStorage.removeItem("ballTrackingJob");
   sessionStorage.setItem("umpireVideo", id);
-  if (!fromReviewLink) {
-    const url = new URL(location.href);
-    if (url.searchParams.has("review")) {
-      url.searchParams.delete("review");
-      history.replaceState(null, "", url);
-    }
-  }
   player.src = base + "video" + videoQuery(id) + "&playback=1";
   background = null;
   points = [];
   draw();
-  if (!state.running) await frame((state.calibration?.reference_frame || 0)/state.video_meta.fps, true);
-  await loadSavedReview();
+  await frame(state.calibration?.reference_frame / state.video_meta.fps || 0, !!state.calibration);
+  $("calibration-details").open = !state.calibration?.verified;
   if (state.frames_processed && state.running) $("tracking").src = base + "frame.jpg" + activeQuery() + "&t=" + Date.now();
 }
 async function loadSavedReview() {
@@ -226,6 +233,50 @@ canvas.onclick = e => {
 $("undo").onclick=()=>{points.pop();edited();};
 $("clear").onclick=()=>{points=[];edited();};
 $("verified").onchange=()=>{dirty=true;render();};
+function selectedClipRange() {
+  const start=Number($("clip-start").value), end=Number($("clip-end").value), duration=player.duration;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(duration) ||
+      start<0 || end>duration || end-start<1) return null;
+  return {start,end};
+}
+function updateClipRange() {
+  const range=selectedClipRange(), duration=player.duration;
+  $("clip-start").max=Number.isFinite(duration)?duration:"";
+  $("clip-end").max=Number.isFinite(duration)?duration:"";
+  if (range) {
+    const length=range.end-range.start;
+    $("clip-duration").textContent=length.toFixed(1)+" s selected";
+    $("clip-range-help").textContent="Selected source range: "+range.start.toFixed(2)+"–"+range.end.toFixed(2)+" s.";
+  } else {
+    $("clip-duration").textContent="Clip range needs attention";
+    $("clip-range-help").textContent="Choose a start and end within the video; the clip must be at least 1 second long.";
+  }
+  render();
+}
+$("clip-start").oninput=$("clip-end").oninput=updateClipRange;
+$("mark-clip-start").onclick=()=>{ $("clip-start").value=player.currentTime.toFixed(2);updateClipRange(); };
+$("mark-clip-end").onclick=()=>{ $("clip-end").value=player.currentTime.toFixed(2);updateClipRange(); };
+player.addEventListener("loadedmetadata",()=>{
+  $("clip-start").value="0";
+  $("clip-end").value=player.duration.toFixed(2);
+  clipPreviewEnd=null;
+  updateClipRange();
+});
+player.addEventListener("timeupdate",()=>{
+  if (clipPreviewEnd!=null && player.currentTime>=clipPreviewEnd) {
+    player.pause();clipPreviewEnd=null;
+  }
+});
+$("preview-clip").onclick=()=>{
+  const range=selectedClipRange();
+  if (!range) {problem("Choose a valid clip range of at least 1 second first.");return;}
+  problem("");clipPreviewEnd=range.end;player.currentTime=range.start;player.play().catch(()=>{});
+};
+$("clip-start-frame").onclick=()=>action(async()=>{
+  const range=selectedClipRange();
+  if(!range)throw Error("Choose a valid clip range first.");
+  await frame(range.start,false);
+});
 $("upload").onchange = () => action(async () => {
   let last;
   for (const file of $("upload").files) {
@@ -243,22 +294,46 @@ $("save").onclick=()=>action(async()=>{
     pitch:points.slice(2),verified:$("verified").checked,band_px:state.calibration?.band_px ?? 6,line_convention:state.calibration?.line_convention ?? "review"});
   if (!isLive()) state=await getState(state.video_id);
   dirty=false;
+  $("calibration-details").open=false;
 });
 function submitReview(scope, endTime = player.currentTime, automatic = false) {
   return action(async () => {
-    const time = isLive() ? null : endTime;
+    const range = scope === "clip" ? selectedClipRange() : null;
+    if (scope === "clip" && !range) throw Error("Choose a valid clip range of at least 1 second first.");
+    const time = isLive() || scope === "clip" ? null : endTime;
     player.pause();
     stopUmpireReplay();
     if (scope === "window" && !isLive() && endTime !== player.currentTime) player.currentTime = endTime;
     const job = await api("review", {video_id:state.video_id, time_s:time,
-      model:$("review-model").value, scope, camera_after_s:automatic ? cameraCursor : null});
+      model:$("review-model").value, scope, start_s:range?.start, end_s:range?.end,
+      camera_after_s:automatic ? cameraCursor : null});
     if (automatic) job.automatic = true;
     currentReview = job;
     sessionStorage.setItem("umpireReview", JSON.stringify({id:job.id, model:job.model}));
     render();
   });
 }
-$("start").onclick = () => submitReview("window");
+$("start").onclick = () => action(async () => {
+  const range = selectedClipRange();
+  if (!range) throw Error("Choose a clip range of at least half a second first.");
+  if (!state.video_id || isLive()) throw Error("Load a video before starting ball tracking.");
+  if (!state.calibration?.verified || !state.calibration?.pitch || dirty)
+    throw Error("Verify and save the pitch calibration before analyzing this clip.");
+  player.pause();
+  finishedTracking = null;
+  const output = $("tracking-video");
+  output.pause(); output.removeAttribute("src"); output.hidden = true;
+  currentTracking = await api("tracking", {video_id:state.video_id,
+    start_s:range.start, end_s:range.end, model:$("review-model").value,
+    color_mode:$("ball-color").value, small_ball_search:$("small-ball-search").checked,
+    trajectory_mode:$("trajectory-mode").value});
+  sessionStorage.setItem("ballTrackingJob", currentTracking.id);
+});
+$("redraw-trail").onclick = () => action(async () => {
+  if (!finishedTracking || currentTracking) return;
+  currentTracking = await api("tracking/" + finishedTracking.id + "/render", {trajectory_mode:$("trajectory-mode").value});
+  sessionStorage.setItem("ballTrackingJob", currentTracking.id);
+});
 $("review-recording").onclick = () => submitReview("recording");
 $("review-selected").onclick = () => action(async () => {
   const ids = recordings.filter(item => batchSelection.has(item.id));
@@ -294,9 +369,12 @@ $("auto-camera").onclick = () => {
   render();
   if (autoCamera) refresh();
 };
-$("review-model").onchange = () => action(async () => { stopUmpireReplay(); await loadSavedReview(); });
+$("review-model").onchange = () => render();
 $("cancel-review").onclick = () => action(async () => {
   currentReview = await api("review/" + currentReview.id + "/cancel", {});
+});
+$("cancel-tracking").onclick = () => action(async () => {
+  if (currentTracking) currentTracking = await api("tracking/" + currentTracking.id + "/cancel", {});
 });
 function element(tag,text) {const el=document.createElement(tag);el.textContent=text;return el;}
 const replayOverlay = $("replay-overlay");
@@ -920,59 +998,110 @@ function render() {
     batch.pending.length + " waiting",
     ...batch.results
   ].filter(Boolean).join("\n");
-  $("upload").disabled = busy;
+  $("upload").disabled = busy || !!currentTracking;
+  $("mark-clip-start").disabled=busy||!state.video_id||isLive();
+  $("mark-clip-end").disabled=busy||!state.video_id||isLive();
+  $("preview-clip").disabled=busy||!selectedClipRange()||isLive();
+  $("clip-start").disabled=busy||!state.video_id||isLive();
+  $("clip-end").disabled=busy||!state.video_id||isLive();
+  $("clip-start-frame").disabled=lock||!state.video_id||isLive();
   $("camera").disabled = busy || cameraConnected || !!currentReview;
   $("disconnect").hidden = !cameraConnected;
   $("disconnect").disabled = busy || !!currentReview;
   const index = recordings.findIndex(item => item.id === state.video_id);
-  $("recordings").disabled = busy || !!currentReview;
-  $("previous").disabled = busy || !!currentReview || index <= 0;
-  $("next").disabled = busy || !!currentReview || index >= recordings.length-1;
+  $("recordings").disabled = busy || !!currentReview || !!currentTracking;
+  $("previous").disabled = busy || !!currentReview || !!currentTracking || index <= 0;
+  $("next").disabled = busy || !!currentReview || !!currentTracking || index >= recordings.length-1;
   for(const id of ["capture","verified"]) $(id).disabled=lock||!selected;
   for(const id of ["clear","undo"]) $(id).disabled=lock||!points.length;
   $("save").disabled=lock||points.length!==6||!dirty;
-  $("start").disabled=lock||!!currentReview||!state.calibration?.pitch||!state.calibration?.verified||dirty||(isLive()&&!cameraReady);
+  $("start").disabled=busy||!!currentTracking||!selectedClipRange()||!selected||isLive()||
+    !state.calibration?.verified||!state.calibration?.pitch||dirty;
   $("review-recording").hidden = isLive();
   $("auto-camera").hidden = !isLive() || !cameraConnected;
   $("auto-camera").disabled = !autoCamera && $("start").disabled;
   $("auto-camera").setAttribute("aria-pressed", String(autoCamera));
   $("auto-camera").textContent = autoCamera ? "Stop automatic camera analysis" : "Start automatic camera analysis";
-  $("review-recording").disabled = $("start").disabled;
-  $("review-model").disabled = !!currentReview;
+  $("review-recording").disabled = lock||!!currentReview||!state.calibration?.pitch||!state.calibration?.verified||dirty||isLive();
+  $("review-model").disabled = !!currentTracking;
+  $("ball-color").disabled = !!currentTracking;
+  $("small-ball-search").disabled = !!currentTracking;
+  $("trajectory-mode").disabled = !!currentTracking;
+  $("redraw-trail").hidden = !finishedTracking || !!currentTracking;
+  $("redraw-trail").disabled = busy || !!currentTracking;
   $("calStatus").textContent=dirty?"Unsaved calibration":state.calibration?(state.calibration.verified?"Verified calibration":"Saved as unverified"):"";
   if (!isLive()) $("meta").textContent=selected?state.video_meta.duration_s+" s · "+state.video_meta.fps.toFixed(2)+" fps":"Choose a recording to begin.";
-  const last = (reviewHistory.get(state.video_id) || []).filter(j => j.model === $("review-model").value).at(-1);
   const progress = $("progress");
   $("cancel-review").hidden = !currentReview;
   $("cancel-review").disabled = busy || !["queued", "processing"].includes(currentReview?.status);
-  if (currentReview) {
-    const done = currentReview.processed_frames ?? 0;
-    const total = currentReview.total_frames ?? (currentReview.interval[1] - currentReview.interval[0]);
+  $("cancel-tracking").hidden = !currentTracking;
+  $("cancel-tracking").disabled = busy || !["queued", "processing"].includes(currentTracking?.status);
+  const trackingJob = currentTracking || finishedTracking;
+  if (currentTracking) {
+    const done = currentTracking.processed_frames ?? 0;
+    const total = currentTracking.total_frames ?? 0;
     const percent = total ? Math.floor(done / total * 100) : 0;
     progress.value = total ? done / total : 0;
-    $("status").textContent = currentReview.status === "queued" ? "Queued" :
-      currentReview.status === "cancelling" ? "Cancelling" : "Analysing · " + percent + "%";
+    $("status").textContent = currentTracking.status === "queued" ? "Queued" :
+      currentTracking.status === "cancelling" ? "Cancelling" :
+      currentTracking.stage === "rendering" ? "Drawing ball paths…" :
+      currentTracking.stage === "recovering" ? "Checking earlier release frames…" :
+      currentTracking.stage === "recovering_shots" ? "Checking outgoing ball flight…" :
+      currentTracking.stage === "encoding" ? "Preparing playback…" : "Tracking · " + percent + "%";
     $("stats").textContent = done + " / " + total + " frames · " +
-      (currentReview.elapsed_s ?? 0) + " s elapsed · " + (currentReview.deliveries_found ?? 0) + " deliveries found";
+      (currentTracking.candidate_detections ?? 0) + " ball candidates";
+  } else if (finishedTracking?.status === "finished") {
+    progress.value = 1;
+    $("status").textContent = "Complete";
+    $("stats").textContent = finishedTracking.model.toUpperCase() + " · " + finishedTracking.seconds +
+      " s · " + finishedTracking.processed_frames + " frames processed · " +
+      (finishedTracking.tracked_frames == null ? finishedTracking.candidate_detections + " candidates (previous tracker)" :
+        finishedTracking.tracked_frames + " frames with a tracked ball") + " · " + finishedTracking.track_candidates + " track paths" +
+        (finishedTracking.interpolated_positions ? " · " + finishedTracking.interpolated_positions + " estimated positions" : "") +
+        (finishedTracking.recovered_shot_frames ? " · " + finishedTracking.recovered_shot_frames + " outgoing frames recovered" : "") +
+        (finishedTracking.inference_reused ? " · trail updated from saved detections" : "");
   } else {
-    progress.value = last?.status === "finished" ? 1 : 0;
-    $("status").textContent = last?.status === "finished" ? "Complete" :
-      last?.status === "cancelled" ? "Cancelled" : last?.status === "failed" ? "Failed" : "Ready";
-    $("stats").textContent = last?.seconds == null ? "" : (last.reused ? "Reused identical analysis · " : "") +
-      last.model.toUpperCase()+" · "+last.seconds+" s · "+last.inference_calls+" YOLO calls · "+last.analysed_frames+" analysed frames";
+    progress.value = 0;
+    $("status").textContent = finishedTracking?.status === "cancelled" ? "Cancelled" : "Ready";
+    $("stats").textContent = !state.calibration?.verified || dirty ?
+      "Choose a clip range, then verify and save the pitch calibration." :
+      "Pitch calibrated. Analyze the selected clip to track the ball and review the first bounce.";
   }
   $("tracking").hidden = true;
+  $("tracking-video").hidden = finishedTracking?.status !== "finished";
+  const nextBounceKey = JSON.stringify([finishedTracking?.id,currentTracking?.id]);
+  if (nextBounceKey !== bounceResultKey) {
+    bounceResultKey = nextBounceKey;
+    window.dispatchEvent(new CustomEvent("ball-tracking-result",{detail:{job:finishedTracking,processing:!!currentTracking}}));
+  }
   $("studio-recording").textContent = isLive() ? "Live camera" : state.video_name || recordings.find(r => r.id === state.video_id)?.name || "No recording selected";
-  const displayed = currentReview || last;
-  $("studio-engine").textContent = (displayed?.checkpoint?.split(/[\\/]/).at(-1) || $("review-model").value.toUpperCase()) +
-    " YOLO · Bounce engine " + (displayed ? displayed.bounce_engine?.toUpperCase() || "not recorded" : "pending");
-  $("studio-mode").textContent = umpireReplay ? "Umpire replay" : $("status").textContent;
+  $("studio-engine").textContent = (trackingJob?.model?.toUpperCase() || $("review-model").value.toUpperCase()) + " · Bounce analysis";
+  $("studio-mode").textContent = $("status").textContent;
   deliveries();
 }
 async function refresh() {
   if (busy || refreshing) return;
   refreshing = true;
   try {
+    if (currentTracking) {
+      const job = await api("tracking/" + currentTracking.id);
+      currentTracking = job;
+      if (["finished", "failed", "cancelled"].includes(job.status)) {
+        currentTracking = null;
+        if (job.status === "finished") {
+          sessionStorage.setItem("ballTrackingJob", job.id);
+          finishedTracking = job;
+          const output = $("tracking-video");
+          output.src = base + "tracking/" + job.id + "/video";
+          output.hidden = false;
+          output.load();
+          output.scrollIntoView({behavior:"smooth", block:"center"});
+        } else {
+          sessionStorage.removeItem("ballTrackingJob");
+          if (job.status === "failed") problem(job.error || "Ball tracking failed");
+        }
+      }
+    }
     if (isLive() && cameraConnected) {
       const info = await api("camera/state");
       cameraReady = info.ready;
@@ -1010,7 +1139,12 @@ async function refresh() {
       await submitReview("window", 0, true);
     }
   } catch (err) {
-    if (currentReview && err.status === 404) {
+    if (currentTracking && err.status === 404) {
+      currentTracking = null;
+      sessionStorage.removeItem("ballTrackingJob");
+      render();
+      problem("This tracking run was interrupted. Your recording is saved; start tracking again.");
+    } else if (currentReview && err.status === 404) {
       currentReview = null;
       sessionStorage.removeItem("umpireReview");
       render();
@@ -1020,31 +1154,48 @@ async function refresh() {
 }
 action(async () => {
   await library();
-  const linkedReview = new URLSearchParams(location.search).get("review");
-  if (linkedReview) {
-    const job = await api("review/" + encodeURIComponent(linkedReview));
-    if (job.status !== "finished" || job.prediction_mode !== "binary" ||
-        !recordings.some(item => item.id === job.video_id)) {
-      throw Error("This saved recording review is unavailable.");
-    }
-    $("review-model").value = job.model;
-    reviewHistory.set(job.video_id, [job]);
-    await select(job.video_id, {fromReviewLink:true});
-    return;
-  }
+  let savedTracking = sessionStorage.getItem("ballTrackingJob");
   const id = sessionStorage.getItem("umpireVideo");
   if (recordings.some(item => item.id === id)) await select(id);
-  const saved = sessionStorage.getItem("umpireReview");
-  if (saved) {
-    const review = JSON.parse(saved);
+  if (savedTracking) {
     try {
-      const job = await api("review/" + review.id);
-      if (job.video_id === state.video_id && job.prediction_mode === "binary") {
-        currentReview = job;
-        $("review-model").value = job.model ?? review.model;
-      } else sessionStorage.removeItem("umpireReview");
+      const savedJob = await api("tracking/" + savedTracking);
+      if (savedJob.video_id !== state.video_id || !["queued", "processing", "cancelling"].includes(savedJob.status)) savedTracking = null;
     } catch (err) {
-      if (err.status === 404) sessionStorage.removeItem("umpireReview");
+      if (err.status === 404) savedTracking = null;
+      else throw err;
+    }
+  }
+  if (!savedTracking && state.video_id && !isLive()) {
+    try {
+      const latest = await api("tracking/latest?video_id=" + encodeURIComponent(state.video_id));
+      savedTracking = latest.id;
+      sessionStorage.setItem("ballTrackingJob", latest.id);
+    } catch (err) {
+      if (err.status !== 404) throw err;
+    }
+  }
+  if (savedTracking) {
+    try {
+      const job = await api("tracking/" + savedTracking);
+      if (job.video_id === state.video_id && ["queued", "processing", "cancelling"].includes(job.status)) {
+        currentTracking = job;
+        $("review-model").value = job.model;
+        $("ball-color").value = job.color_mode || "lime";
+        $("small-ball-search").checked = job.small_ball_search !== false;
+        $("trajectory-mode").value = job.trajectory_mode || "smooth";
+        sessionStorage.setItem("ballTrackingJob", job.id);
+      } else if (job.video_id === state.video_id && job.status === "finished") {
+        finishedTracking = job;
+        $("review-model").value = job.model;
+        $("ball-color").value = job.color_mode || "lime";
+        $("small-ball-search").checked = job.small_ball_search !== false;
+        $("trajectory-mode").value = job.trajectory_mode || "smooth";
+        $("tracking-video").src = base + "tracking/" + job.id + "/video";
+        $("tracking-video").hidden = false;
+      } else sessionStorage.removeItem("ballTrackingJob");
+    } catch (err) {
+      if (err.status === 404) sessionStorage.removeItem("ballTrackingJob");
       else throw err;
     }
   }

@@ -1,4 +1,6 @@
-# Smart Turf Umpire handover
+# Historical development handover
+
+> Snapshot from an earlier checkout. Paths, phase status, and next steps below may be stale. Use the repository-root `README.md` for current setup and folder guidance.
 
 Project root is C:\Users\Atharva\Downloads\TURF_PROJECT. This is a local recorded-video umpire for underarm turf cricket. It verifies a bowling delivery and fits the first ground contact in source-image pixels. The rule applies to every calibrated recording.
 

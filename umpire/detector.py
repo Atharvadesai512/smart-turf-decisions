@@ -67,8 +67,15 @@ class YoloDetector:
             import torch
             device = device if torch.cuda.is_available() else "cpu"
         self.device = device
-        self.classes = list(classes) if classes is not None else None
         self._model = YOLO(weights)
+        if classes is not None:
+            self.classes = list(classes)
+        else:
+            names = self._model.names
+            class_names = names if isinstance(names, dict) else dict(enumerate(names))
+            normalized = {int(index): str(name).strip().lower() for index, name in class_names.items()}
+            ball_ids = [index for index, name in normalized.items() if name in {"ball", "sports ball"}]
+            self.classes = ball_ids or None
         self.calls = 0
         self.boxes_returned = 0
 

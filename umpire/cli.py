@@ -15,6 +15,7 @@ import argparse
 import csv
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -28,6 +29,7 @@ from .detector import Detection, Detectors
 from .midline import MiddleLineCalibration
 from .pipeline import UmpirePipeline, encode_jpeg
 from .settings import UmpireSettings
+from .live import VideoAnalysis
 
 
 # --------------------------------------------------------------- self testing
@@ -104,6 +106,23 @@ def self_test(verbose: bool = True) -> int:
     check("signed distance sign", cal.signed_bowler_px((600, 300)) > 0)
     check("round trip serialisation",
           MiddleLineCalibration.from_dict(cal.to_dict()).side_of((600, 900)) == "batsman")
+
+    print("missing detector checkpoint")
+    with tempfile.TemporaryDirectory() as folder:
+        video_path = Path(folder) / "recording.mp4"
+        video_path.write_bytes(b"placeholder")
+        analysis = VideoAnalysis(UmpireSettings(ball_weights=str(Path(folder) / "missing.pt")))
+        analysis.video_id = "self-test:recording.mp4"
+        analysis.video_path = video_path
+        analysis.meta = {"frames": 1}
+        analysis.calibration = cal
+        check("result key tolerates missing checkpoint", analysis.result_key() is not None)
+        try:
+            analysis.start(start_frame=0, end_frame=1)
+        except ValueError as exc:
+            check("analysis reports missing checkpoint", "checkpoint is missing" in str(exc))
+        else:
+            check("analysis reports missing checkpoint", False, "no error was raised")
 
     print("first-bounce estimation")
     pts = _flight(bounce_at=15)
@@ -309,6 +328,34 @@ def self_test(verbose: bool = True) -> int:
                                   release_point=[50, 150], batsman_point=[440, 150],
                                   pitch=[[50, 50], [50, 250], [440, 250], [440, 50]])
     probe_pipeline = UmpirePipeline(quiet, settings, fps=60, detectors=Boxes(), log=lambda _: None)
+    release_area = ReleaseArea(quiet, 560, 300)
+    check("calibrated pitch width keeps a bowler near the edge in the release gate",
+          release_area.half_width < 0.8 * quiet.length_px
+          and release_area.at_release(release_area.origin + release_area.normal * 75))
+    check("calibrated pitch width excludes a fielder outside the bowler-end lane",
+          not release_area.at_release(release_area.origin + release_area.normal * 170))
+    phoenix_cal = MiddleLineCalibration(
+        p1=[933.82, 668.99], p2=[1311.05, 664.47],
+        bowler_reference=[948.50, 580.89], verified=True,
+        release_point=[948.50, 580.89], batsman_point=[1434.15, 832.99],
+        pitch=[[854.76, 583.15], [1042.24, 578.63],
+               [1753.78, 812.66], [1114.53, 853.32]],
+    )
+    phoenix_area = ReleaseArea(phoenix_cal, 1920, 1080)
+    check("Phoenix calibration keeps the bowler's release approach searchable",
+          phoenix_area.at_release(np.array([870., 465.])))
+    check("Phoenix false player detection at frame 4274 is outside the release lane",
+          not phoenix_area.at_release(np.array([1110.7, 411.2])))
+    appearance_drift = [
+        BallSample(0, 50, 150, .8, 6, 6),
+        BallSample(2, 62, 150, .8, 6, 6),
+        BallSample(4, 74, 150, .8, 6, 6),
+        BallSample(5, 80, 150, None, 6, 6, "appearance"),
+        BallSample(6, 100, 150, None, 6, 6, "appearance"),
+        BallSample(7, 125, 150, None, 6, 6, "appearance"),
+    ]
+    check("appearance-only drift cannot verify release-area departure",
+          not probe_pipeline._verified_departure(appearance_drift, release_area, True))
     still = np.zeros((300, 560, 3), np.uint8)
     for i in range(15):
         probe_pipeline.process(still, i)

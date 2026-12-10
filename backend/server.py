@@ -6,6 +6,8 @@ import logging
 import json
 import math
 import os
+import re
+import shutil
 from pathlib import Path
 from threading import Event, RLock, Thread
 import time
@@ -20,10 +22,16 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from umpire.live import VideoAnalysis, _advance_source_frames, list_videos, resolve_video
+from umpire.live import VideoAnalysis, _advance_source_frames, browser_video, list_videos, resolve_video
 from umpire.midline import MiddleLineCalibration
 from umpire.bounce import classify_contact, detect_local_contact
 from umpire.delivery import BallSample
+from umpire.ball_tracking import track_clip, render_tracking_clip
+from backend.annotation_api import make_annotation_router
+from backend.bounce_review_api import make_bounce_review_router
+from umpire.bounce_review import overrides_path
+from umpire.tracklet_linking import primary_path
+from umpire.annotation_store import source_key
 
 app = FastAPI(title="Smart Turf Umpire")
 UMPIRE = VideoAnalysis()
@@ -32,6 +40,9 @@ views: dict[str, VideoAnalysis] = {}
 pending = deque()
 active = None
 removed_path = Path("sessions/library_removed.json")
+ball_annotation_root = Path("datasets/ball_annotations")
+annotation_router, annotation_store, prepare_annotations, export_annotations = make_annotation_router(UMPIRE.settings, ball_annotation_root)
+app.include_router(annotation_router)
 
 
 def hidden_videos():
@@ -318,6 +329,23 @@ def upload(file: UploadFile = File(...)):
         return UMPIRE.upload(file.filename or "", file.file)
 
 
+@app.post("/api/umpire/ball-annotation")
+def old_annotation_client():
+    raise HTTPException(409, "Refresh the annotation page to use exact source frames. Your existing labels are saved.")
+
+
+@app.get("/api/umpire/ball-annotations")
+def ball_annotation_stats():
+    rows = annotation_store.records()
+    positives = sum(row["kind"] == "ball" for row in rows)
+    return {"total": len(rows), "ball": positives, "no_ball": len(rows) - positives}
+
+
+@app.get("/api/umpire/ball-annotations/export.zip")
+def export_ball_annotations():
+    return export_annotations(prepare_annotations()["id"])
+
+
 @app.get("/api/umpire/video")
 def media(video_id: str):
     path = resolve_video(UMPIRE.settings, video_id)
@@ -352,6 +380,9 @@ def still(payload: Still):
 @app.post("/api/umpire/calibration")
 def calibrate(payload: Line):
     with controls:
+        if any(job["video_id"] == payload.video_id and job["status"] in {"queued", "processing", "cancelling"}
+               for job in tracking_jobs.values()):
+            raise ValueError("Wait for ball tracking to finish before changing this calibration")
         if payload.video_id == camera.video_id:
             if not camera_frames:
                 raise ValueError("Connect the camera and capture a calibration frame")
@@ -427,13 +458,23 @@ camera_error = None
 REVIEW_MODELS = {
     "v2": Path("models/ball_v2_best.pt"),
     "v6": Path("results/ball_training/ball_v6_verified/weights/best.pt"),
+    "y26": Path("models/yolo26s.pt"),
+    "friend-pilot": Path("results/ball_training/friend_candidate_20261208/weights/best.pt"),
+    "kaggle-round2": Path("results/ball_training/kaggle_candidate_20261209/weights/best.pt"),
+    "kaggle-round3": Path("results/ball_training/kaggle_round3_20261209/weights/best.pt"),
+    "coco-round4": Path("results/ball_training/coco_round4_20261209/tracking_candidate.pt"),
+    "round6-best": Path("results/ball_training/round6_20261210/weights/best.pt"),
+    "round6-epoch15": Path("results/ball_training/round6_20261210/inference_checkpoints/epoch15.pt"),
 }
+TRACKING_MODELS = REVIEW_MODELS
 review_log = logging.getLogger(__name__)
 reviews = {}
 review_keys = {}
 review_queue = deque()
 active_reviews = {}
 review_worker = None
+tracking_jobs = {}
+tracking_cancels = {}
 
 
 class CameraInput(BaseModel):
@@ -441,11 +482,252 @@ class CameraInput(BaseModel):
 
 
 class Review(Selection):
-    model: Literal["v2", "v6"] = "v2"
-    scope: Literal["window", "recording"] = "window"
+    model: Literal["v2", "v6", "y26", "friend-pilot", "kaggle-round2", "kaggle-round3", "coco-round4", "round6-best", "round6-epoch15"] = "y26"
+    scope: Literal["window", "recording", "clip"] = "window"
     fresh: bool = False
     time_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    start_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    end_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     camera_after_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class BallTrackingRequest(BaseModel):
+    video_id: str
+    start_s: float = Field(ge=0, allow_inf_nan=False)
+    end_s: float = Field(gt=0, allow_inf_nan=False)
+    model: Literal["y26", "v2", "v6", "friend-pilot", "kaggle-round2", "kaggle-round3", "coco-round4", "round6-best", "round6-epoch15"] = "y26"
+    color_mode: Literal["lime", "any"] = "any"
+    small_ball_search: bool = True
+    trajectory_mode: Literal["smooth", "raw"] = "smooth"
+
+
+class TrackingRenderRequest(BaseModel):
+    trajectory_mode: Literal["smooth", "raw"] = "smooth"
+
+
+def _run_ball_tracking(job, cancelled, source_path, checkpoint, output_path, meta, settings):
+    with controls:
+        job["status"] = "processing"
+        job["started_at"] = time.monotonic()
+
+    def update_progress(done, total, detections, stage="tracking"):
+        with controls:
+            job["processed_frames"] = done
+            job["total_frames"] = total
+            job["candidate_detections"] = detections
+            job["stage"] = stage
+
+    try:
+        matched_profile = job["model"] in {"y26", "friend-pilot", "kaggle-round2", "kaggle-round3", "coco-round4", "round6-best", "round6-epoch15"}
+        image_size = 960 if matched_profile else settings.ball_imgsz
+        confidence = 0.10 if matched_profile else settings.ball_conf
+        with controls:
+            job.update(image_size=image_size, confidence=confidence)
+        result = track_clip(
+            Path(source_path), job["start_frame"], job["end_frame"], Path(checkpoint),
+            Path(output_path), meta["fps"], image_size, confidence,
+            settings.device, cancelled, update_progress, color_mode=job["color_mode"],
+            small_ball_search=job["small_ball_search"],
+            trajectory_mode=job["trajectory_mode"],
+            release_point=(job.get("calibration") or {}).get("release_point"),
+        )
+        if not cancelled.is_set():
+            with controls:
+                job["stage"] = "encoding"
+            browser_video(Path(output_path))
+        with controls:
+            if cancelled.is_set():
+                Path(output_path).unlink(missing_ok=True)
+                job.update(status="cancelled")
+            else:
+                job.update(status="finished", **result,
+                           video_url=f"/api/umpire/tracking/{job['id']}/video")
+            tracking_result_path = Path(output_path).parent / f"{job['id']}.json"
+            tracking_result_path.write_text(json.dumps(job), encoding="utf-8")
+    except Exception as exc:
+        with controls:
+            if cancelled.is_set():
+                job.update(status="cancelled")
+            else:
+                job.update(status="failed", error=str(exc))
+            tracking_result_path = Path(output_path).parent / f"{job['id']}.json"
+            tracking_result_path.write_text(json.dumps(job), encoding="utf-8")
+        Path(output_path).unlink(missing_ok=True)
+
+
+@app.post("/api/umpire/tracking")
+def request_ball_tracking(payload: BallTrackingRequest):
+    if payload.video_id == camera.video_id:
+        raise ValueError("Ball tracking needs a recorded or uploaded clip")
+    source = view(payload.video_id)
+    duration = float(source.meta["frames"]) / float(source.meta["fps"])
+    if payload.end_s <= payload.start_s:
+        raise ValueError("The clip end must be later than its start")
+    if payload.end_s - payload.start_s < 0.5:
+        raise ValueError("Select at least half a second of video")
+    if payload.end_s > duration:
+        raise ValueError(f"Clip end must be within the video ({duration:.2f} s)")
+    checkpoint = TRACKING_MODELS[payload.model].resolve()
+    if not checkpoint.is_file():
+        raise ValueError(f"YOLO {payload.model.upper()} checkpoint is missing: {checkpoint}")
+
+    start_frame = max(0, math.floor(payload.start_s * source.meta["fps"]))
+    end_frame = min(source.meta["frames"], math.ceil(payload.end_s * source.meta["fps"]))
+    job_id = uuid4().hex
+    output_path = Path("sessions") / "tracking_runs" / f"ball_track_{job_id}.mp4"
+    job = {
+        "id": job_id, "video_id": payload.video_id, "model": payload.model,
+        "checkpoint_sha256": source_key(checkpoint),
+        "color_mode": payload.color_mode,
+        "small_ball_search": payload.small_ball_search,
+        "trajectory_mode": payload.trajectory_mode,
+        "start_s": payload.start_s, "end_s": payload.end_s,
+        "start_frame": start_frame, "end_frame": end_frame,
+        "status": "queued", "processed_frames": 0,
+        "total_frames": end_frame - start_frame, "candidate_detections": 0,
+        "requested_at": time.time(),
+        "calibration": source.calibration.to_dict() if source.calibration else None,
+    }
+    cancelled = Event()
+    with controls:
+        tracking_jobs[job_id] = job
+        tracking_cancels[job_id] = cancelled
+        output_path.parent.mkdir(parents=True,exist_ok=True)
+        (output_path.parent / f"{job_id}.json").write_text(json.dumps(job),encoding="utf-8")
+    Thread(target=_run_ball_tracking,
+           args=(job, cancelled, source.video_path, checkpoint, output_path,
+                 dict(source.meta), source.settings), daemon=True).start()
+    return dict(job)
+
+
+@app.get("/api/umpire/tracking/active")
+def active_ball_tracking():
+    with controls:
+        return [dict(job) for job in tracking_jobs.values() if job["status"] in {"queued","processing","cancelling"}]
+
+
+@app.get("/api/umpire/tracking/latest")
+def latest_ball_tracking(video_id: str):
+    result_dir = Path("sessions") / "tracking_runs"
+    for result_path in sorted(result_dir.glob("*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True):
+        try:
+            job = json.loads(result_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if job.get("video_id") == video_id and job.get("status") == "finished":
+            job.pop("start_frame", None)
+            job.pop("end_frame", None)
+            return job
+    raise HTTPException(404, "No completed tracking run for this clip")
+
+
+@app.get("/api/umpire/tracking/{tracking_id}")
+def ball_tracking_status(tracking_id: str):
+    with controls:
+        job = tracking_jobs.get(tracking_id)
+        snapshot = dict(job) if job is not None else None
+    if snapshot is None:
+        result_path = Path("sessions") / "tracking_runs" / f"{tracking_id}.json"
+        if not result_path.is_file():
+            raise HTTPException(404, "Tracking run not found")
+        try:
+            snapshot = json.loads(result_path.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError as exc:
+            raise HTTPException(500, "Tracking result could not be read") from exc
+        if snapshot.get("status") in {"queued","processing","cancelling"}:
+            snapshot.update(status="failed",error="The service restarted during this run. Start tracking again; saved recordings are preserved.")
+    snapshot.pop("start_frame", None)
+    snapshot.pop("end_frame", None)
+    return snapshot
+
+
+def _run_tracking_render(job, cancelled, source_path, trace_path, output_path, meta):
+    started = time.perf_counter()
+    with controls:
+        job.update(status="processing", stage="rendering")
+    try:
+        shutil.copy2(trace_path, output_path.with_suffix(".tracks.jsonl"))
+        if overrides_path(trace_path).is_file():
+            shutil.copy2(overrides_path(trace_path),overrides_path(output_path.with_suffix(".tracks.jsonl")))
+        rows = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+        confirmed = {primary_path(row) for row in rows if primary_path(row) is not None}
+        tracked, stats = render_tracking_clip(source_path, rows[0]["frame"], output_path.with_suffix(".tracks.jsonl"),
+            output_path, meta["fps"], meta["width"], meta["height"], confirmed, cancelled,
+            trajectory_mode=job["trajectory_mode"])
+        if not cancelled.is_set():
+            with controls:
+                job.update(stage="encoding", processed_frames=len(rows))
+            browser_video(output_path)
+        with controls:
+            if cancelled.is_set():
+                job.update(status="cancelled")
+                output_path.unlink(missing_ok=True)
+            else:
+                job.update(status="finished", tracked_frames=tracked, **stats,
+                    seconds=round(time.perf_counter()-started,2), renderer_version="full-flight-v5",
+                    video_url=f"/api/umpire/tracking/{job['id']}/video")
+    except Exception as exc:
+        with controls:
+            job.update(status="cancelled" if cancelled.is_set() else "failed", error=str(exc))
+        output_path.unlink(missing_ok=True)
+    with controls:
+        (output_path.parent / f"{job['id']}.json").write_text(json.dumps(job), encoding="utf-8")
+
+
+@app.post("/api/umpire/tracking/{tracking_id}/render")
+def redraw_ball_tracking(tracking_id: str, payload: TrackingRenderRequest):
+    if not re.fullmatch(r"[0-9a-f]{32}", tracking_id):
+        raise HTTPException(404, "Tracking result not found")
+    previous = ball_tracking_status(tracking_id)
+    if previous["status"] != "finished":
+        raise ValueError("Wait for tracking to finish before updating its trail")
+    folder = Path("sessions/tracking_runs")
+    trace = folder / f"ball_track_{tracking_id}.tracks.jsonl"
+    if not trace.is_file() or not trace.stat().st_size:
+        raise ValueError("This old result has no saved detections. Run tracking again once.")
+    source = view(previous["video_id"])
+    job_id = uuid4().hex
+    job = {**previous, "id":job_id, "status":"queued", "stage":"rendering",
+           "trajectory_mode":payload.trajectory_mode, "source_tracking_id":tracking_id,
+           "inference_reused":True, "processed_frames":0, "requested_at":time.time()}
+    for field in ("video_url", "smoother", "interpolated_positions", "rejected_trajectory_spikes"):
+        job.pop(field, None)
+    cancelled = Event()
+    with controls:
+        tracking_jobs[job_id] = job
+        tracking_cancels[job_id] = cancelled
+        (folder / f"{job_id}.json").write_text(json.dumps(job),encoding="utf-8")
+    Thread(target=_run_tracking_render, args=(job,cancelled,source.video_path,trace,
+        folder / f"ball_track_{job_id}.mp4",dict(source.meta)), daemon=True).start()
+    return dict(job)
+
+
+@app.post("/api/umpire/tracking/{tracking_id}/cancel")
+def cancel_ball_tracking(tracking_id: str):
+    with controls:
+        job = tracking_jobs.get(tracking_id)
+        if job is None:
+            raise HTTPException(404, "Tracking run not found")
+        if job["status"] in {"queued", "processing"}:
+            tracking_cancels[tracking_id].set()
+            job["status"] = "cancelling"
+        return dict(job)
+
+
+@app.get("/api/umpire/tracking/{tracking_id}/video")
+def ball_tracking_video(tracking_id: str):
+    with controls:
+        job = tracking_jobs.get(tracking_id)
+        if job is not None and job.get("status") != "finished":
+            raise HTTPException(404, "Annotated tracking video is not ready")
+        source_path = Path("sessions") / "tracking_runs" / f"ball_track_{tracking_id}.mp4"
+    if not source_path.is_file():
+        raise HTTPException(404, "Annotated tracking video was not found")
+    return FileResponse(browser_video(source_path), media_type="video/mp4",
+                        filename=f"ball_tracking_{tracking_id}.mp4")
+
+
+app.include_router(make_bounce_review_router(UMPIRE.settings,ball_tracking_status))
 
 
 def capture_camera(device, stop):
@@ -620,7 +902,9 @@ def run_review(job, analysis, bounds, frames, reference, cancelled):
         if cancelled.is_set():
             return
         completed = dict(job, status="finished", result=latest, deliveries=deliveries,
-                   inference_calls=calls, release_rejections=state.get("release_rejections", []), seconds=round(time.perf_counter() - started, 3),
+                   inference_calls=calls, release_rejections=state.get("release_rejections", []),
+                   release_diagnostics=state.get("release_diagnostics", {}),
+                   seconds=round(time.perf_counter() - started, 3),
                    scanned_frames=state["scan_frames"], analysed_frames=state["dense_frames"],
                    window_frames=bounds[1] - bounds[0], fps=analysis.meta["fps"],
                    session_dir=str(analysis.session_dir))
@@ -663,6 +947,8 @@ def request_review(payload: Review):
         source = camera if live else view(payload.video_id)
         if live and payload.scope == "recording":
             raise ValueError("Full recording analysis is available for recorded video")
+        if live and payload.scope == "clip":
+            raise ValueError("Clip range analysis is available for recorded video")
         checkpoint = REVIEW_MODELS[payload.model].resolve()
         if not checkpoint.is_file():
             raise ValueError(f"YOLO {payload.model.upper()} checkpoint is missing: {checkpoint}")
@@ -684,6 +970,17 @@ def request_review(payload: Review):
             if payload.scope == "recording":
                 first, end = 0, source.meta["frames"]
                 lo, hi = 0.0, end / source.meta["fps"]
+            elif payload.scope == "clip":
+                duration = source.meta["frames"] / source.meta["fps"]
+                if payload.start_s is None or payload.end_s is None:
+                    raise ValueError("Set both the clip start and end times")
+                if payload.end_s - payload.start_s < 1.0:
+                    raise ValueError("Select a clip at least 1 second long")
+                if payload.end_s > duration:
+                    raise ValueError(f"Clip end must be within the recording ({duration:.2f} s)")
+                lo, hi = payload.start_s, payload.end_s
+                first = max(0, math.floor(lo * source.meta["fps"]))
+                end = min(source.meta["frames"], math.ceil(hi * source.meta["fps"]))
             else:
                 lo, hi, first, end = recorded_interval(source.meta, payload.time_s)
             bounds = (first, end)
@@ -719,7 +1016,7 @@ def request_review(payload: Review):
 
 
 @app.get("/api/umpire/saved-review")
-def latest_recording_review(video_id: str, model: Literal["v2", "v6"] = "v2"):
+def latest_recording_review(video_id: str, model: Literal["v2", "v6", "y26", "friend-pilot", "kaggle-round2", "kaggle-round3", "coco-round4", "round6-best", "round6-epoch15"] = "v2"):
     resolve_video(UMPIRE.settings, video_id)
     recent_window = None
     for path in sorted(Path("sessions").glob("turf_analysis_*/review_*.json"), reverse=True):
@@ -746,6 +1043,8 @@ def review_status(review_id: str):
                 job["total_frames"] = end - start
                 job["elapsed_s"] = round(time.monotonic() - job["processing_started"], 1) if "processing_started" in job else 0
                 job["deliveries_found"] = len(analysis.pipeline.decisions) if analysis.pipeline else 0
+                if analysis.pipeline:
+                    job["release_diagnostics"] = dict(analysis.pipeline.release_diagnostics)
             return with_decision_modes(job)
         if len(review_id) == 32 and all(c in "0123456789abcdef" for c in review_id):
             saved = next(Path("sessions").glob(f"turf_analysis_*/review_{review_id}.json"), None)

@@ -73,6 +73,14 @@ class UmpirePipeline:
         self.detector_first = detector_first
         self.detector_probe_frames = 0
         self.release_rejections = []
+        self.release_diagnostics = {
+            "proposals": 0,
+            "outside_release_gate": 0,
+            "no_local_motion": 0,
+            "accepted_seeds": 0,
+            "departure_rejected": 0,
+            "verified_departures": 0,
+        }
         self.release_history = deque(maxlen=max(16, round(self.fps * 1.05)))
         self.log = log
         self.detectors = detectors or Detectors(
@@ -135,24 +143,16 @@ class UmpirePipeline:
             probe = self.detector_first and index % max(1, round(self.fps / 12)) == 0
             if index >= self.rearm_at and probe and not motion_recent:
                 self.detector_probe_frames += 1
-                detections = [d for d in self.detectors.ball_detections(frame)
-                              if area.at_release(d.center) and self.segmenter.moving_release_box(frame, d)]
+                detections = self._release_candidates(frame, self.detectors.nearby_ball(
+                    frame, area.search_center, max(96, area.search_radius)))
             elif index >= self.rearm_at and motion_recent:
-                if area.derived:
-                    dense_release = area.foreshortened_release and self.fps <= 30
-                    if dense_release or index % 2 == 0 or index <= self.release_retry_until:
-                        detections = [d for d in self.detectors.ball_detections(frame)
-                                      if self.segmenter.moving_release_box(frame, d)]
-                else:
-                    detections = self.detectors.nearby_ball(frame, area.origin, max(96, int(area.radius * 1.6)))
-                    if not detections and index % 3 == 0:
-                        detections = self.detectors.nearby_ball(frame, area.origin, max(64, int(area.radius)))
-                detections = [d for d in detections if area.at_release(d.center)]
+                dense_release = area.foreshortened_release and self.fps <= 30
+                if dense_release or index % 2 == 0 or index <= self.release_retry_until:
+                    detections = self._release_candidates(frame, self.detectors.nearby_ball(
+                        frame, area.search_center, max(96, area.search_radius)))
                 if not area.derived and index <= self.release_retry_until:
-                    detections.extend(d for d in self.detectors.ball_detections(frame)
-                                      if area.at_release(d.center))
-                    detections = sorted((d for d in detections if self.segmenter.moving_release_box(frame, d)),
-                                        key=lambda d: d.conf, reverse=True)
+                    detections.extend(self._release_candidates(frame, self.detectors.ball_detections(frame)))
+                    detections = sorted(detections, key=lambda d: d.conf, reverse=True)
         elif area.in_flight(predicted) or self.release_confirmed:
             # Extrapolation can cross the flight boundary a frame before the ball.
             # Check the source frame before ending a verified delivery.
@@ -184,21 +184,9 @@ class UmpirePipeline:
                             along <= max(1, before.radius_px*.2)*(after.frame-before.frame)):
                         first = j
                 flight = samples[first:]
-                measured = [s for s in flight if s.conf is not None]
-                advance = (flight[-1].point-flight[0].point) @ area.axis
-                distance = sum(np.linalg.norm(b.point-a.point) for a,b in zip(flight,flight[1:]))
-                anchored_departure = (len(measured) >= 2 and
-                                      (measured[-1].point-measured[0].point) @ area.axis >
-                                      max(10, measured[0].radius_px*3))
                 motion_supported = self.motion_at >= flight[0].frame - self.fps * .35
-                independent_departure = (self.detector_first and area.derived and len(measured) >= 3
-                                         and measured[-1].frame - measured[0].frame >= 2)
-                left_release_area = (advance > area.radius if area.derived else
-                                     (flight[-1].point-area.origin) @ area.axis > area.radius)
-                if (anchored_departure and left_release_area and len(flight) >= 3
-                        and (motion_supported or independent_departure or not self.detector_first)
-                        and advance > max(12, area.radius*.4, flight[0].radius_px*3)
-                        and advance > distance*.6 and area.in_flight(flight[-1].point)):
+                if (len(flight) >= 3
+                        and self._verified_departure(flight, area, motion_supported)):
                     if self.segmenter.has_incoming_release_track(flight) or self._preceded_by_rebound(samples):
                         self.release_rejections.append({
                             "frame": flight[0].frame,
@@ -212,7 +200,9 @@ class UmpirePipeline:
                         samples = flight
                         self.release_confirmed = True
                         self.release_verified_frame = index
+                        self.release_diagnostics["verified_departures"] += 1
                 elif progress < -area.radius*.25 or index-samples[0].frame > self.fps*.65:
+                    self.release_diagnostics["departure_rejected"] += 1
                     self.segmenter.reset()
             if self.release_confirmed:
                 latest = samples[-1]
@@ -323,6 +313,38 @@ class UmpirePipeline:
             if any(follows(anchor, (first.frame, first.point)) for anchor in reachable):
                 return True
         return False
+
+    def _verified_departure(self, flight, area, motion_supported: bool) -> bool:
+        """Use YOLO measurements, not appearance-only drift, to verify release."""
+        measured = [sample for sample in flight if sample.conf is not None]
+        if len(measured) < 2:
+            return False
+        first, last = measured[0], measured[-1]
+        advance = float((last.point - first.point) @ area.axis)
+        distance = sum(float(np.linalg.norm(b.point - a.point))
+                       for a, b in zip(measured, measured[1:]))
+        anchored = advance > max(10, first.radius_px * 3)
+        independent = (self.detector_first and area.derived and len(measured) >= 3
+                       and last.frame - first.frame >= 2)
+        if not (anchored and (motion_supported or independent or not self.detector_first)):
+            return False
+        left_release = (advance > area.radius if area.derived else
+                        float((last.point - area.origin) @ area.axis) > area.radius)
+        return (left_release
+                and advance > max(12, area.radius * .4, first.radius_px * 3)
+                and advance > distance * .6
+                and area.in_flight(last.point))
+
+    def _release_candidates(self, frame, proposals):
+        """Count why ball proposals do or do not seed a delivery track."""
+        proposals = list(proposals)
+        self.release_diagnostics["proposals"] += len(proposals)
+        in_area = [d for d in proposals if self.area.at_release(d.center)]
+        self.release_diagnostics["outside_release_gate"] += len(proposals) - len(in_area)
+        moving = [d for d in in_area if self.segmenter.moving_release_box(frame, d)]
+        self.release_diagnostics["no_local_motion"] += len(in_area) - len(moving)
+        self.release_diagnostics["accepted_seeds"] += len(moving)
+        return moving
 
     def begin_window(self):
         self.release_history.clear()
@@ -711,6 +733,7 @@ class UmpirePipeline:
             "deliveries": [self._public_state(d) for d in self.decisions][::-1],
             "delivery_count": len(self.decisions),
             "release_rejections": self.release_rejections,
+            "release_diagnostics": dict(self.release_diagnostics),
         }
 
     def _public_state(self, decision: dict) -> dict:

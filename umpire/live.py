@@ -272,7 +272,11 @@ class VideoAnalysis:
             return (info.st_size, info.st_mtime_ns)
         calibration = self.calibration.to_dict()
         calibration.pop("created_at", None)
-        identity = [self.video_id, file_stamp(self.video_path), file_stamp(self.settings.ball_weights),
+        try:
+            weights_stamp = file_stamp(self.settings.ball_weights)
+        except FileNotFoundError:
+            weights_stamp = None
+        identity = [self.video_id, file_stamp(self.video_path), weights_stamp,
                     calibration, vars(self.settings), "detector-first-v30-pitch-contact"]
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
@@ -293,6 +297,9 @@ class VideoAnalysis:
 
         if not 0 <= start_frame < (end_frame or self.meta["frames"]) <= self.meta["frames"]:
             raise ValueError("Invalid analysis interval")
+        checkpoint = Path(self.settings.ball_weights)
+        if not checkpoint.is_file():
+            raise ValueError(f"Ball detector checkpoint is missing: {checkpoint.resolve()}")
         if reference_image is None:
             self.capture_still(self.video_id, self.calibration.reference_frame)
         else:
@@ -596,6 +603,7 @@ class VideoAnalysis:
             "saved_at": datetime.now().isoformat(timespec="seconds"),
             "frames_processed": self.frames_processed,
             "calibration": self.calibration.to_dict() if self.calibration else None,
+            "release_diagnostics": self.pipeline.release_diagnostics,
             "deliveries": self.pipeline.decisions,
         }
         for d in self.pipeline.decisions[self._saved_decisions:]:

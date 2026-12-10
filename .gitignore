@@ -1,6 +1,9 @@
 ﻿*.mp4
 *.mov
 *.avi
+*.mkv
+*.m4v
+*.webm
 *.pt
 sessions/
 datasets/
@@ -8,5 +11,16 @@ runs/
 results/
 new_dataset/
 __pycache__/
+*.py[cod]
 .venv/
 /archive/
+.env
+.env.*
+!.env.example
+node_modules/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db
+*.log

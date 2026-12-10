@@ -3,7 +3,6 @@ Set-Location -LiteralPath $PSScriptRoot
 $candidates = @(
     "$PSScriptRoot\.venv\Scripts\python.exe",
     "$env:VIRTUAL_ENV\Scripts\python.exe",
-    "D:\jj\EdgeFleet_CricketBallTracking\venv\Scripts\python.exe",
     "python"
 )
 foreach ($interpreter in $candidates) {
